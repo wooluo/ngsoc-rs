@@ -1,0 +1,16 @@
+[package]
+name = "ngsoc-report"
+version = "1.0.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+calamine = { version = "0.38.0", features = ["dates"] }
+chrono = "0.4.46"
+clap = { version = "4.6.10", features = ["derive"] }
+eframe = "0.33.3"
+rfd = "0.17.2"
+
+[profile.release]
+opt-level = 2
+strip = true
