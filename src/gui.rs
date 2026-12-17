@@ -12,6 +12,7 @@ use eframe::egui;
 
 use crate::excel;
 use crate::model::ReportMode;
+use crate::ngsoc;
 use crate::report;
 
 const WINDOW_TITLE: &str = "NGSOC 告警处置耗时报告工具 (Rust) v1.0";
@@ -20,8 +21,13 @@ const WINDOW_TITLE: &str = "NGSOC 告警处置耗时报告工具 (Rust) v1.0";
 enum JobMsg {
     /// (0-100, 描述)
     Progress(u8, String),
-    /// 生成完成，携带完整 HTML
-    Done(Result<String>),
+    Done(Result<JobOutput>),
+}
+
+/// 任务产物：报告 HTML 或登录校验结果。
+enum JobOutput {
+    Report(String),
+    LoginCheck(String),
 }
 
 struct NgsocApp {
@@ -35,10 +41,17 @@ struct NgsocApp {
     html: Option<String>,
     /// 下一帧弹出保存对话框
     ask_save: bool,
+    /// NGSOC 登录地址（API 直连）
+    api_url: String,
+    /// NGSOC API 授权码
+    api_token: String,
+    /// 检索最近 N 小时
+    api_hours: u32,
 }
 
 impl NgsocApp {
     fn new() -> Self {
+        let saved = ngsoc::load_config();
         Self {
             input_path: None,
             mode: ReportMode::DayNight,
@@ -47,6 +60,9 @@ impl NgsocApp {
             rx: None,
             html: None,
             ask_save: false,
+            api_url: saved.aisoc_url,
+            api_token: saved.token,
+            api_hours: 24,
         }
     }
 
@@ -63,7 +79,7 @@ impl NgsocApp {
             let mut fwd = |p: u8, s: String| {
                 let _ = tx.send(JobMsg::Progress(p, s));
             };
-            let html = (|| -> Result<String> {
+            let out = (|| -> Result<JobOutput> {
                 let res = excel::read_input(&path, &mut fwd)?;
                 if res.records.is_empty() {
                     return Err(anyhow!("没有读取到任何有效告警数据"));
@@ -71,9 +87,73 @@ impl NgsocApp {
                 let _ = tx.send(JobMsg::Progress(75, "正在生成图表与报告...".into()));
                 let html = report::build_html(&res.records, mode, &res.warnings);
                 let _ = tx.send(JobMsg::Progress(100, "生成完成".into()));
-                Ok(html)
+                Ok(JobOutput::Report(html))
             })();
-            let _ = tx.send(JobMsg::Done(html));
+            let _ = tx.send(JobMsg::Done(out));
+        });
+        self.rx = Some(rx);
+    }
+
+    /// 从 NGSOC API 拉取告警并生成报告（后台线程）。
+    fn start_api_job(&mut self) {
+        let url = self.api_url.trim().to_string();
+        let token = self.api_token.trim().to_string();
+        let hours = self.api_hours.max(1);
+        let mode = self.mode;
+        let (tx, rx) = channel();
+        self.progress = 0.0;
+        self.status = format!("正在连接 {url} ...");
+        self.html = None;
+        std::thread::spawn(move || {
+            let mut fwd = |p: u8, s: String| {
+                let _ = tx.send(JobMsg::Progress(p, s));
+            };
+            let run = (|| -> Result<JobOutput> {
+                let client = ngsoc::Client::new(&url, &token)?;
+                let _ = tx.send(JobMsg::Progress(5, "正在校验鉴权...".into()));
+                let _user = client.login_check()?;
+                let states: Vec<String> = ["1", "2", "3", "5"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect();
+                let (records, skipped) =
+                    client.fetch_records(hours, &states, 5000, &mut fwd)?;
+                if records.is_empty() {
+                    return Err(anyhow!("检索到 0 条已处置告警，请扩大时间范围或调整处置状态"));
+                }
+                let warnings = if skipped > 0 {
+                    vec![format!("未处置/无处置时间告警 {skipped} 条已跳过")]
+                } else {
+                    Vec::new()
+                };
+                let _ = tx.send(JobMsg::Progress(75, "正在生成图表与报告...".into()));
+                let html = report::build_html(&records, mode, &warnings);
+                // 成功后保存配置，下次免输入
+                let _ = ngsoc::save_config(&ngsoc::SavedConfig {
+                    aisoc_url: url,
+                    token,
+                });
+                let _ = tx.send(JobMsg::Progress(100, "生成完成".into()));
+                Ok(JobOutput::Report(html))
+            })();
+            let _ = tx.send(JobMsg::Done(run));
+        });
+        self.rx = Some(rx);
+    }
+
+    /// 仅校验登录地址 + 授权码（后台线程）。
+    fn test_connection(&mut self) {
+        let url = self.api_url.trim().to_string();
+        let token = self.api_token.trim().to_string();
+        let (tx, rx) = channel();
+        self.status = format!("正在连接 {url} ...");
+        std::thread::spawn(move || {
+            let out = (|| -> Result<JobOutput> {
+                let client = ngsoc::Client::new(&url, &token)?;
+                let user = client.login_check()?;
+                Ok(JobOutput::LoginCheck(user))
+            })();
+            let _ = tx.send(JobMsg::Done(out));
         });
         self.rx = Some(rx);
     }
@@ -94,15 +174,22 @@ impl NgsocApp {
                     JobMsg::Done(res) => {
                         job_done = true;
                         match res {
-                            Ok(html) => {
+                            Ok(JobOutput::Report(html)) => {
                                 self.progress = 1.0;
                                 self.status = "生成完成，请选择保存位置".into();
                                 self.html = Some(html);
                                 self.ask_save = true;
                             }
+                            Ok(JobOutput::LoginCheck(user)) => {
+                                self.status = if user.is_empty() {
+                                    "连接成功（鉴权有效）".into()
+                                } else {
+                                    format!("连接成功，平台用户：{user}")
+                                };
+                            }
                             Err(e) => {
                                 self.progress = 0.0;
-                                self.status = format!("处理失败: {e}");
+                                self.status = format!("失败: {e}");
                             }
                         }
                     }
@@ -170,6 +257,56 @@ impl eframe::App for NgsocApp {
         let busy = self.rx.is_some();
 
         egui::CentralPanel::default().show(ctx, |ui| {
+            // NGSOC 平台 API 直连
+            ui.group(|ui| {
+                ui.label(egui::RichText::new("NGSOC 平台（API 直连）").strong());
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add_sized([64.0, 18.0], egui::Label::new("登录地址"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.api_url)
+                            .hint_text("https://10.x.x.x/login")
+                            .desired_width(ui.available_width() - 8.0),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.add_sized([64.0, 18.0], egui::Label::new("API授权码"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.api_token)
+                            .password(true)
+                            .hint_text("平台「API 管理」页生成的长期授权码")
+                            .desired_width(ui.available_width() - 210.0),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("检索范围：最近");
+                    ui.add(
+                        egui::DragValue::new(&mut self.api_hours)
+                            .range(1..=720)
+                            .suffix("小时"),
+                    );
+                    if ui.add_enabled(!busy, egui::Button::new("测试连接")).clicked() {
+                        self.test_connection();
+                    }
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("从API拉取并生成报告"))
+                        .clicked()
+                    {
+                        self.start_api_job();
+                    }
+                });
+                ui.label(
+                    egui::RichText::new(
+                        "授权码是平台「API 管理」页生成的长期码；浏览器 Cookie 里的同名值是会话令牌，会过期。\
+                         拉取成功后地址与授权码保存到 ~/.config/ngsoc-report/config.json",
+                    )
+                    .weak()
+                    .small(),
+                );
+            });
+
+            ui.add_space(8.0);
+
             // 数据源选择
             ui.group(|ui| {
                 ui.label(egui::RichText::new("数据源选择").strong());

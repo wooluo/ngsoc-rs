@@ -19,13 +19,39 @@ cargo build --release
 
 ## 使用
 
+### NGSOC 平台 API 直连（免导出 Excel，v1.1.0+）
+
+填 **登录地址** + **API 授权码**，直接在线拉取告警生成同样的报告（对接链路参考
+[AutoAlarmAnalyzer-Go](https://github.com/wooluo/AutoAlarmAnalyzer-Go) 的 `internal/aisoc`）：
+
+```bash
+# 授权码：平台「API 管理」页生成的长期授权码
+# （浏览器 Cookie 里的 NGSOC-Access-Token 是会话令牌，会过期，不适用）
+ngsoc-report fetch -U "https://10.72.241.192/login" -k "<API授权码>"
+
+# 常用参数
+ngsoc-report fetch -U https://10.72.241.192 -k XXX \
+  --hours 168 --states 5 --max 5000 --mode day-night -o 周报.html
+```
+
+- `-U/--url`：登录地址，自动规整（补 `https://`、去掉 `/login` 等路径）
+- `-H/--hours`：检索最近 N 小时（默认 24）
+- `-S/--states`：处置状态 `1`待处置 `2`处置中 `3`不处置 `4`误报 `5`已处置，
+  默认 `1,2,3,5`，也接受中文状态名；未处置的记录无处置时间，自动跳过并在报告中说明
+- `-m/--max`：最多拉取条数（默认 5000，分页每页 ≤100）
+- 拉取成功后地址与授权码保存到 `~/.config/ngsoc-report/config.json`
+  （权限 0600），之后 `ngsoc-report fetch` 不带参数即可复用
+- 传输层对齐平台行为：自签证书不校验、不走系统代理、强制 HTTP/1.1，
+  网络抖动自动重试（2/5/10s），401/403 给出授权码失效提示
+- GUI 同样支持：顶部「NGSOC 平台（API 直连）」分组里填写、测试连接、一键生成
+
 ### GUI（无参数直接运行）
 
 ```bash
 ngsoc-report
 ```
 
-- 「选择单个文件」/「选择目录」，或直接把 `.xlsx` 拖进窗口
+- 「选择单个文件」/「选择目录」，或直接把 `.xlsx` 拖进窗口；也可填 NGSOC 地址与授权码在线拉取
 - 选择报表模式（白班/夜班、上班/其余时间）
 - 点「生成HTML报告」→ 选择保存位置
 
@@ -79,6 +105,7 @@ src/
   excel.rs   calamine 读取：表头别名、跳行、时间解析（文本/Excel 序列数）、目录批量
   chart.rs   SVG 折线图与散点图
   report.rs  HTML 组装（CSS 沿用原版 .dataframe 主题）
+  ngsoc.rs  NGSOC API 客户端：授权码直连、检索分页、配置持久化（0600）
   gui.rs     egui 界面：拖拽导入、后台线程 + 进度条、保存对话框
 ```
 

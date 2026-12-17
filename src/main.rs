@@ -7,6 +7,7 @@ mod chart;
 mod excel;
 mod gui;
 mod model;
+mod ngsoc;
 mod report;
 
 use std::path::{Path, PathBuf};
@@ -60,6 +61,30 @@ enum Command {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+    /// 从 NGSOC 平台 API 拉取告警并生成报告（免导出 Excel）
+    Fetch {
+        /// NGSOC 登录地址（如 https://10.72.241.192/login，可只填主机）
+        #[arg(short = 'U', long)]
+        url: Option<String>,
+        /// API 授权码（平台「API 管理」页生成的长期授权码）
+        #[arg(short = 'k', long)]
+        token: Option<String>,
+        /// 检索最近 N 小时的告警
+        #[arg(short = 'H', long, default_value_t = 24)]
+        hours: u32,
+        /// 处置状态筛选（逗号分隔：1待处置 2处置中 3不处置 4误报 5已处置）
+        #[arg(short = 'S', long, default_value = "1,2,3,5")]
+        states: String,
+        /// 最多拉取条数
+        #[arg(short = 'm', long, default_value_t = 5000)]
+        max: usize,
+        /// 班次模式（仅长参数，-m 已被 max 占用）
+        #[arg(long, value_enum, default_value_t = ModeArg::DayNight)]
+        mode: ModeArg,
+        /// 输出 HTML 路径（缺省 ./NGSOC_报告.html，已存在时自动加时间戳）
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
     /// 启动图形界面（缺省行为）
     Gui,
 }
@@ -68,8 +93,87 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Some(Command::Run { input, mode, output }) => cli_run(&input, mode.into(), output.as_deref()),
+        Some(Command::Fetch {
+            url,
+            token,
+            hours,
+            states,
+            max,
+            mode,
+            output,
+        }) => cli_fetch(url, token, hours, &states, max, mode.into(), output.as_deref()),
         Some(Command::Gui) | None => gui::launch().context("GUI 运行失败"),
     }
+}
+
+/// API 拉取模式：--url/--token 未给时回退到已保存的本地配置。
+fn cli_fetch(
+    url: Option<String>,
+    token: Option<String>,
+    hours: u32,
+    states: &str,
+    max: usize,
+    mode: ReportMode,
+    output: Option<&Path>,
+) -> Result<()> {
+    let saved = ngsoc::load_config();
+    let url = url.or_else(|| {
+        (!saved.aisoc_url.is_empty()).then(|| saved.aisoc_url.clone())
+    });
+    let token = token.filter(|t| !t.trim().is_empty()).or_else(|| {
+        (!saved.token.is_empty()).then(|| saved.token.clone())
+    });
+    let Some(url) = url else {
+        bail!("未提供登录地址：请用 --url 指定，或先在 GUI 中保存过配置");
+    };
+    let Some(token) = token else {
+        bail!("未提供 API 授权码：请用 --token 指定（平台「API 管理」页生成）");
+    };
+
+    let states: Vec<String> = states
+        .split(',')
+        .filter_map(ngsoc::dispose_state_code)
+        .collect();
+
+    let client = ngsoc::Client::new(&url, &token)?;
+    print!("正在校验鉴权...");
+    let user = client.login_check()?;
+    println!("成功（用户：{}）", if user.is_empty() { "?" } else { &user });
+
+    let mut progress = |p: u8, msg: String| println!("[{p:>3}%] {msg}");
+    let (records, skipped) = client.fetch_records(hours, &states, max, &mut progress)?;
+    // 成功后保存配置，下次 fetch 免输入
+    let _ = ngsoc::save_config(&ngsoc::SavedConfig {
+        aisoc_url: url.clone(),
+        token: token.clone(),
+    });
+    if records.is_empty() {
+        bail!("检索到 0 条已处置告警，请调整 --hours / --states 后重试");
+    }
+
+    let warnings = if skipped > 0 {
+        vec![format!("未处置/无处置时间告警 {skipped} 条已跳过")]
+    } else {
+        Vec::new()
+    };
+    println!("正在生成图表与报告...");
+    let html = report::build_html(&records, mode, &warnings);
+
+    let out = output
+        .map(PathBuf::from)
+        .unwrap_or_else(default_output)
+        .with_extension("html");
+    std::fs::write(&out, &html)
+        .with_context(|| format!("写入报告失败: {}", out.display()))?;
+
+    let s = Stats::of(records.iter());
+    println!("\n处置耗时分析（API 拉取，最近 {hours} 小时）：");
+    println!("有效告警数量：{}", s.count);
+    println!("平均处置耗时：{:.1} 分钟", s.avg_minutes.unwrap_or(0.0));
+    println!("最长处置耗时：{:.1} 分钟", s.max_minutes.unwrap_or(0.0));
+    println!("超时告警数量：{}", s.over_count);
+    println!("\n报告已生成: {}", out.display());
+    Ok(())
 }
 
 fn cli_run(input: &Path, mode: ReportMode, output: Option<&Path>) -> Result<()> {
